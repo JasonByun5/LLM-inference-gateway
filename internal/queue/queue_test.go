@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -120,6 +121,34 @@ func TestCancelWhileWaiting(t *testing.T) {
 	q.Release(0)
 	if err := q.Acquire(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCapacityGrowthAdmitsWaiters(t *testing.T) {
+	var c atomic.Int64
+	c.Store(1)
+	q := New(8, 0, func() int { return int(c.Load()) })
+	if err := q.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { done <- q.Acquire(context.Background()) }()
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	c.Store(2)
+	q.Release(0)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("waiter %d still blocked after capacity grew", i+1)
+		}
 	}
 }
 

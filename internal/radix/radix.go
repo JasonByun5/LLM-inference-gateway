@@ -33,11 +33,17 @@ func (r *Tree) Remove(blocks []uint64, worker string) {
 		if next == nil {
 			return
 		}
-		cur = next
-		cur.workers[worker]--
-		if cur.workers[worker] <= 0 {
-			delete(cur.workers, worker)
+		next.workers[worker]--
+		if next.workers[worker] <= 0 {
+			delete(next.workers, worker)
 		}
+		// Every sequence below next also passes through next, so an
+		// empty next means its whole subtree is empty.
+		if len(next.workers) == 0 {
+			delete(cur.children, block)
+			return
+		}
+		cur = next
 	}
 }
 

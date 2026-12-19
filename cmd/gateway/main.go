@@ -163,6 +163,7 @@ func main() {
 		LoadPenalty:   *loadPenalty,
 		Capacity:      *cacheBlocks,
 		TTL:           *cacheTTL,
+		Slots:         *slots,
 	})
 	q := queue.New(*queueSize, *maxWait, func() int {
 		return pool.Healthy() * *slots
@@ -241,7 +242,11 @@ func main() {
 		copySkipHop(w.Header(), resp.Header)
 
 		w.WriteHeader(resp.StatusCode)
-		io.Copy(flushWriter{w, flusher}, resp.Body)
+		if _, err := io.Copy(flushWriter{w, flusher}, resp.Body); err != nil {
+			// Status 200 is already sent; aborting is the only way to tell
+			// the client the stream is incomplete.
+			panic(http.ErrAbortHandler)
+		}
 	})
 
 	log.Printf("gateway listening on :8080 (backend=%v)", origins)

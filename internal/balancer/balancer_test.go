@@ -79,6 +79,30 @@ func TestCacheAwarePrefersOverlap(t *testing.T) {
 	}
 }
 
+func TestCacheAwareSkipsFullWorker(t *testing.T) {
+	p := New([]string{
+		"http://localhost:9001",
+		"http://localhost:9002",
+	}, CacheAware, CacheConfig{
+		OverlapWeight: 10,
+		LoadPenalty:   1,
+		Capacity:      8,
+		Slots:         1,
+	})
+
+	first, err := p.Pick([]uint64{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := p.Pick([]uint64{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.URL == first.URL {
+		t.Fatalf("second pick went to full worker %s", first.URL)
+	}
+}
+
 func TestCacheAwareEvictsOldest(t *testing.T) {
 	p := New([]string{"http://localhost:9001"}, CacheAware, CacheConfig{
 		Capacity: 3,

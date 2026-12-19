@@ -22,6 +22,7 @@ type CacheConfig struct {
 	LoadPenalty   float64
 	Capacity      int           // predicted blocks kept per worker
 	TTL           time.Duration // how long a predicted entry stays valid
+	Slots         int           // concurrent requests per worker; a full worker loses to one with room
 }
 
 type cachedPrefix struct {
@@ -173,6 +174,7 @@ func (p *Pool) pickCacheAware(blocks []uint64) *Backend {
 
 	var best *Backend
 	bestScore := math.Inf(-1)
+	bestFull := false
 
 	for i := range p.backends {
 		b := &p.backends[i]
@@ -183,10 +185,12 @@ func (p *Pool) pickCacheAware(blocks []uint64) *Backend {
 
 		overlap := matched[b.URL]
 		score := p.cache.OverlapWeight*float64(overlap) - p.cache.LoadPenalty*float64(b.inflight)
+		full := p.cache.Slots > 0 && b.inflight >= p.cache.Slots
 
-		if best == nil || score > bestScore {
+		if best == nil || (bestFull && !full) || (full == bestFull && score > bestScore) {
 			best = b
 			bestScore = score
+			bestFull = full
 		}
 	}
 

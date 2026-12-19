@@ -37,6 +37,7 @@ func (q *Queue) Acquire(ctx context.Context) error {
 		q.mu.Unlock()
 		return ErrNoCapacity
 	}
+	q.admitLocked(cap)
 
 	//no waiters
 	if q.serving < cap && len(q.waiters) == 0 {
@@ -107,11 +108,16 @@ func (q *Queue) drop(ch chan struct{}) {
 }
 
 func (q *Queue) handoffLocked() {
-	if len(q.waiters) > 0 {
-		ch := q.waiters[0]
-		q.waiters = q.waiters[1:]
-		close(ch)
-		return
-	}
 	q.serving--
+	q.admitLocked(q.capacity())
+}
+
+// admitLocked wakes waiters in order while there is room. Capacity can
+// change between calls as backends go unhealthy or recover.
+func (q *Queue) admitLocked(cap int) {
+	for len(q.waiters) > 0 && q.serving < cap {
+		close(q.waiters[0])
+		q.waiters = q.waiters[1:]
+		q.serving++
+	}
 }

@@ -78,6 +78,8 @@ type stats struct {
 	ok     atomic.Int64
 	err429 atomic.Int64
 	err502 atomic.Int64
+	// transport errors, other statuses, and streams cut off mid-body
+	errOther atomic.Int64
 }
 
 func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.Recorder, st *stats, wg *sync.WaitGroup) {
@@ -88,6 +90,7 @@ func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.
 
 	resp, err := http.Post(url, "application/json", body)
 	if err != nil {
+		st.errOther.Add(1)
 		return
 	}
 
@@ -98,6 +101,8 @@ func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.
 			st.err429.Add(1)
 		case http.StatusBadGateway:
 			st.err502.Add(1)
+		default:
+			st.errOther.Add(1)
 		}
 		io.Copy(io.Discard, resp.Body)
 		return
@@ -115,6 +120,7 @@ func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.
 			break
 		}
 		if err != nil {
+			st.errOther.Add(1)
 			return
 		}
 	}
@@ -129,7 +135,7 @@ func ms(d time.Duration) string {
 
 func csvHeader() []string {
 	return []string{
-		"label", "policy", "workload", "rate", "sent", "ok", "err_429", "err_502",
+		"label", "policy", "workload", "rate", "sent", "ok", "err_429", "err_502", "err_other",
 		"ttft_p50", "ttft_p99", "total_p50", "total_p99",
 	}
 }
@@ -182,6 +188,7 @@ func appendCSV(path string, label string, policy string, workload string, rate f
 	} else {
 		rows = ensureColumn(rows, "policy", 1)
 		rows = ensureColumn(rows, "workload", 2)
+		rows = ensureColumn(rows, "err_other", 8)
 	}
 
 	rows = append(rows, []string{
@@ -193,6 +200,7 @@ func appendCSV(path string, label string, policy string, workload string, rate f
 		strconv.FormatInt(st.ok.Load(), 10),
 		strconv.FormatInt(st.err429.Load(), 10),
 		strconv.FormatInt(st.err502.Load(), 10),
+		strconv.FormatInt(st.errOther.Load(), 10),
 		ms(ttft.Percentile(0.50)),
 		ms(ttft.Percentile(0.99)),
 		ms(total.Percentile(0.50)),
@@ -253,8 +261,8 @@ func main() {
 				fmt.Printf("policy=%s\n", *policy)
 			}
 			fmt.Printf("workload=%s\n", *workload)
-			fmt.Printf("sent=%d  ok=%d  err_429=%d  err_502=%d\n",
-				st.sent.Load(), st.ok.Load(), st.err429.Load(), st.err502.Load())
+			fmt.Printf("sent=%d  ok=%d  err_429=%d  err_502=%d  err_other=%d\n",
+				st.sent.Load(), st.ok.Load(), st.err429.Load(), st.err502.Load(), st.errOther.Load())
 			fmt.Printf("ttft:  p50=%v p95=%v p99=%v\n",
 				ttft.Percentile(0.50), ttft.Percentile(0.95), ttft.Percentile(0.99))
 			fmt.Printf("total:  p50=%v p95=%v p99=%v\n",

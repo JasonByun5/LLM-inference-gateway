@@ -79,6 +79,21 @@ func TestRemoveDropsWorker(t *testing.T) {
 	}
 }
 
+func TestRemovePrunesNodes(t *testing.T) {
+	r := New()
+	r.Insert([]uint64{1, 2, 3}, "worker-a")
+	r.Insert([]uint64{1, 2, 9}, "worker-a")
+
+	r.Remove([]uint64{1, 2, 3}, "worker-a")
+	if _, ok := r.root.children[1].children[2].children[3]; ok {
+		t.Fatal("removed leaf still in tree")
+	}
+	r.Remove([]uint64{1, 2, 9}, "worker-a")
+	if len(r.root.children) != 0 {
+		t.Fatalf("root still has %d children", len(r.root.children))
+	}
+}
+
 func TestNoMatch(t *testing.T) {
 	r := New()
 	r.Insert([]uint64{1, 2, 3}, "worker-a")
