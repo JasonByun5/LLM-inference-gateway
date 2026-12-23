@@ -1,0 +1,17 @@
+label,policy,workload,rate,sent,ok,err_429,err_502,err_other,ttft_p50,ttft_p99,total_p50,total_p99,cached_pct
+rep1,control,sessions,1,30,30,0,0,0,261.05,327.77,545.66,649.44,38.9
+rep1,round-robin,sessions,1,30,30,0,0,0,269.47,370.60,550.02,647.26,32.2
+rep1,least-inflight,sessions,1,30,30,0,0,0,261.23,270.21,546.84,562.63,39.6
+rep1,cache-aware,sessions,1,30,30,0,0,0,261.59,270.85,549.38,561.51,39.6
+rep2,round-robin,sessions,1,30,30,0,0,0,269.32,280.98,555.23,575.02,33.6
+rep2,least-inflight,sessions,1,30,30,0,0,0,261.38,267.43,549.79,558.76,39.5
+rep2,cache-aware,sessions,1,30,30,0,0,0,259.24,265.13,547.39,560.73,39.5
+rep2,control,sessions,1,30,30,0,0,0,263.19,267.52,551.16,555.95,39.6
+rep1,control,unique,1,30,30,0,0,0,73.66,84.07,369.83,382.96,29.7
+rep1,round-robin,unique,1,30,30,0,0,0,82.06,89.30,376.04,392.57,28.6
+rep1,least-inflight,unique,1,30,30,0,0,0,74.75,82.76,376.00,394.79,28.9
+rep1,cache-aware,unique,1,30,30,0,0,0,76.11,81.51,372.57,403.91,27.6
+rep2,round-robin,unique,1,30,30,0,0,0,81.67,116.78,376.98,407.66,26.8
+rep2,least-inflight,unique,1,30,30,0,0,0,76.20,79.16,373.64,390.86,27.6
+rep2,cache-aware,unique,1,30,30,0,0,0,74.05,82.29,372.15,387.48,28.2
+rep2,control,unique,1,30,30,0,0,0,76.91,83.14,373.21,379.14,27.6

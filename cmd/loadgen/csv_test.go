@@ -63,8 +63,8 @@ func TestAppendCSVAddsPolicyColumn(t *testing.T) {
 }
 
 func TestWorkloads(t *testing.T) {
-	sharedA := requestBody("shared", 16)
-	sharedB := requestBody("shared", 16)
+	sharedA, _ := requestBody("shared", 16, nil)
+	sharedB, _ := requestBody("shared", 16, nil)
 	if sharedA == sharedB {
 		t.Fatal("shared requests should differ in the question number")
 	}
@@ -77,12 +77,15 @@ func TestWorkloads(t *testing.T) {
 	if err := json.Unmarshal([]byte(sharedB), &b); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(a.Prompt, sharedPrefix) || !strings.HasPrefix(b.Prompt, sharedPrefix) {
+	if !strings.HasPrefix(a.Prompt, conversationPrefix(0)) || !strings.HasPrefix(b.Prompt, conversationPrefix(0)) {
 		t.Fatal("shared prompts must start with the same prefix")
 	}
+	if !strings.Contains(a.Prompt, runSalt) {
+		t.Fatal("shared prompts must carry the run salt")
+	}
 
-	uniqueA := requestBody("unique", 16)
-	uniqueB := requestBody("unique", 16)
+	uniqueA, _ := requestBody("unique", 16, nil)
+	uniqueB, _ := requestBody("unique", 16, nil)
 	var u, v struct {
 		Prompt string `json:"prompt"`
 	}
@@ -94,5 +97,104 @@ func TestWorkloads(t *testing.T) {
 	}
 	if u.Prompt[0] == v.Prompt[0] {
 		t.Fatalf("unique prompts share a first byte: %q and %q", u.Prompt, v.Prompt)
+	}
+	if !strings.Contains(u.Prompt, runSalt) {
+		t.Fatal("unique prompts must carry the run salt")
+	}
+}
+
+func TestSessionsWorkload(t *testing.T) {
+	const open, turns = 2, 3
+	c := newConversations(open, turns)
+
+	asked := map[string]int{}
+	for i := 0; i < 20; i++ {
+		prompt, answered := c.nextPrompt()
+		answered()
+		prefix, _, ok := strings.Cut(prompt, " Question ")
+		if !ok {
+			t.Fatal("prompt has no question")
+		}
+		asked[prefix]++
+	}
+
+	if len(asked) <= open {
+		t.Fatalf("saw %d conversations, want finished ones to be replaced", len(asked))
+	}
+	for prefix, n := range asked {
+		if n > turns {
+			t.Fatalf("conversation asked %d questions, want at most %d: %q", n, turns, prefix[:40])
+		}
+	}
+	seen := map[string]bool{}
+	for prefix := range asked {
+		if seen[prefix[:32]] {
+			t.Fatalf("two conversations share their first 32 bytes: %q", prefix[:32])
+		}
+		seen[prefix[:32]] = true
+	}
+}
+
+func TestSessionsSameOrderEveryRun(t *testing.T) {
+	a, b := newConversations(3, 4), newConversations(3, 4)
+	for i := 0; i < 30; i++ {
+		pa, answeredA := a.nextPrompt()
+		pb, answeredB := b.nextPrompt()
+		answeredA()
+		answeredB()
+		if pa != pb {
+			t.Fatalf("request %d differs between two runs:\n%q\n%q", i, pa[:48], pb[:48])
+		}
+	}
+}
+
+func TestSessionsWaitForAnswer(t *testing.T) {
+	c := newConversations(2, 10)
+	prefixOf := func(prompt string) string {
+		prefix, _, _ := strings.Cut(prompt, " Question ")
+		return prefix
+	}
+
+	first, firstAnswered := c.nextPrompt()
+	second, _ := c.nextPrompt()
+	if prefixOf(first) == prefixOf(second) {
+		t.Fatal("a conversation asked again before its answer arrived")
+	}
+
+	third, _ := c.nextPrompt()
+	if p := prefixOf(third); p == prefixOf(first) || p == prefixOf(second) {
+		t.Fatal("a waiting conversation asked again")
+	}
+
+	firstAnswered()
+	fourth, _ := c.nextPrompt()
+	if prefixOf(fourth) != prefixOf(first) {
+		t.Fatal("the answered conversation did not ask next")
+	}
+}
+
+func TestFindPromptTimings(t *testing.T) {
+	body := "data: {\"choices\":[{\"delta\":{\"content\":\"Blue\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{}}],\"timings\":{\"cache_n\":177,\"prompt_n\":7,\"prompt_ms\":75.2}}\n\n" +
+		"data: [DONE]\n\n"
+	got, ok := findPromptTimings([]byte(body))
+	if !ok || got.CacheN != 177 || got.PromptN != 7 {
+		t.Fatalf("got %+v ok=%v, want cache_n=177 prompt_n=7", got, ok)
+	}
+
+	if _, ok := findPromptTimings([]byte("data: {\"token\":\"hi\",\"worker\":\"w1\"}\n\ndata: [DONE]\n\n")); ok {
+		t.Fatal("found timings in a stream that has none")
+	}
+}
+
+func TestCachedPct(t *testing.T) {
+	st := &stats{}
+	if got := cachedPct(st); got != "" {
+		t.Fatalf("no reports: got %q, want empty", got)
+	}
+	st.promptCached.Store(150)
+	st.promptEvaluated.Store(50)
+	if got := cachedPct(st); got != "75.0" {
+		t.Fatalf("got %q, want 75.0", got)
 	}
 }

@@ -1,10 +1,3 @@
-// Command loadgen fires requests at the gateway and reports latency percentiles.
-//
-// Rung 4: implement a load tester that
-//   - sends requests at a configurable rate (open-loop: don't wait for
-//     responses before sending the next request),
-//   - records per-request latency,
-//   - prints p50 / p95 / p99 at the end.
 package main
 
 import (
@@ -26,8 +19,6 @@ import (
 	"time"
 )
 
-// sharedPrefix is long enough that prefill dominates, and identical on every
-// shared-workload request. Only the question number at the end changes.
 const sharedPrefix = "You are a careful assistant for the inference gateway benchmark. " +
 	"Use the glossary exactly. Alpha means the first worker. Beta means the second worker. " +
 	"Gamma means the third worker. A slot is one sequence in the KV cache. " +
@@ -42,6 +33,73 @@ const sharedPrefix = "You are a careful assistant for the inference gateway benc
 
 var promptSeq atomic.Int64
 
+var runSalt = strconv.FormatInt(time.Now().UnixNano(), 36)
+
+func conversationPrefix(id int64) string {
+	return fmt.Sprintf("Conversation %d of run %s. ", id, runSalt) + sharedPrefix
+}
+
+type conversations struct {
+	mu    sync.Mutex
+	rng   *rand.Rand
+	open  []conversation
+	turns int
+	next  int64
+}
+
+type conversation struct {
+	id      int64
+	asked   int
+	waiting bool
+}
+
+func newConversations(open, turns int) *conversations {
+	c := &conversations{rng: rand.New(rand.NewSource(1)), turns: turns}
+	for i := 0; i < open; i++ {
+		c.next++
+		c.open = append(c.open, conversation{id: c.next})
+	}
+	return c
+}
+
+func (c *conversations) nextPrompt() (prompt string, answered func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var ready []int
+	for i := range c.open {
+		if !c.open[i].waiting {
+			ready = append(ready, i)
+		}
+	}
+	if len(ready) == 0 {
+		c.next++
+		return conversationPrefix(c.next) + " Question 1.", noAnswer
+	}
+
+	i := ready[c.rng.Intn(len(ready))]
+	conv := &c.open[i]
+	conv.asked++
+	prompt = conversationPrefix(conv.id) + fmt.Sprintf(" Question %d.", conv.asked)
+	if conv.asked >= c.turns {
+		c.next++
+		*conv = conversation{id: c.next}
+		return prompt, noAnswer
+	}
+
+	id := conv.id
+	conv.waiting = true
+	return prompt, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.open[i].id == id {
+			c.open[i].waiting = false
+		}
+	}
+}
+
+func noAnswer() {}
+
 func marshalPrompt(prompt string, maxTokens int) string {
 	b, err := json.Marshal(map[string]any{
 		"prompt":     prompt,
@@ -53,16 +111,19 @@ func marshalPrompt(prompt string, maxTokens int) string {
 	return string(b)
 }
 
-func requestBody(workload string, maxTokens int) string {
+func requestBody(workload string, maxTokens int, convs *conversations) (body string, answered func()) {
 	switch workload {
 	case "shared":
 		n := promptSeq.Add(1)
-		return marshalPrompt(sharedPrefix+fmt.Sprintf(" Question %d.", n), maxTokens)
+		return marshalPrompt(conversationPrefix(0)+fmt.Sprintf(" Question %d.", n), maxTokens), noAnswer
+	case "sessions":
+		prompt, done := convs.nextPrompt()
+		return marshalPrompt(prompt, maxTokens), done
 	case "unique":
 		n := promptSeq.Add(1)
-		return marshalPrompt(fmt.Sprintf("%d is a standalone request about subject %d and salt %d.", n, n, n), maxTokens)
+		return marshalPrompt(fmt.Sprintf("%d-%s is a standalone request about subject %d and salt %d.", n, runSalt, n, n), maxTokens), noAnswer
 	default:
-		return requests[rand.Intn(len(requests))]
+		return requests[rand.Intn(len(requests))], noAnswer
 	}
 }
 
@@ -74,12 +135,42 @@ var requests = []string{
 }
 
 type stats struct {
-	sent   atomic.Int64
-	ok     atomic.Int64
-	err429 atomic.Int64
-	err502 atomic.Int64
-	// transport errors, other statuses, and streams cut off mid-body
-	errOther atomic.Int64
+	sent            atomic.Int64
+	ok              atomic.Int64
+	err429          atomic.Int64
+	err502          atomic.Int64
+	errOther        atomic.Int64
+	promptCached    atomic.Int64
+	promptEvaluated atomic.Int64
+}
+
+type promptTimings struct {
+	CacheN  int64 `json:"cache_n"`
+	PromptN int64 `json:"prompt_n"`
+}
+
+func findPromptTimings(body []byte) (promptTimings, bool) {
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		data, ok := bytes.CutPrefix(line, []byte("data: "))
+		if !ok || !bytes.Contains(data, []byte(`"timings"`)) {
+			continue
+		}
+		var chunk struct {
+			Timings *promptTimings `json:"timings"`
+		}
+		if json.Unmarshal(data, &chunk) == nil && chunk.Timings != nil {
+			return *chunk.Timings, true
+		}
+	}
+	return promptTimings{}, false
+}
+
+func cachedPct(st *stats) string {
+	cached, evaluated := st.promptCached.Load(), st.promptEvaluated.Load()
+	if cached+evaluated == 0 {
+		return ""
+	}
+	return strconv.FormatFloat(100*float64(cached)/float64(cached+evaluated), 'f', 1, 64)
 }
 
 func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.Recorder, st *stats, wg *sync.WaitGroup) {
@@ -109,6 +200,7 @@ func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.
 	}
 
 	buf := make([]byte, 4096)
+	var stream bytes.Buffer
 	gotFirst := false
 	for {
 		n, err := resp.Body.Read(buf)
@@ -116,6 +208,7 @@ func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.
 			ttft.Record(time.Since(t0))
 			gotFirst = true
 		}
+		stream.Write(buf[:n])
 		if err == io.EOF {
 			break
 		}
@@ -127,6 +220,10 @@ func sendOne(url string, request string, ttft *metrics.Recorder, total *metrics.
 
 	total.Record(time.Since(t0))
 	st.ok.Add(1)
+	if t, ok := findPromptTimings(stream.Bytes()); ok {
+		st.promptCached.Add(t.CacheN)
+		st.promptEvaluated.Add(t.PromptN)
+	}
 }
 
 func ms(d time.Duration) string {
@@ -136,7 +233,7 @@ func ms(d time.Duration) string {
 func csvHeader() []string {
 	return []string{
 		"label", "policy", "workload", "rate", "sent", "ok", "err_429", "err_502", "err_other",
-		"ttft_p50", "ttft_p99", "total_p50", "total_p99",
+		"ttft_p50", "ttft_p99", "total_p50", "total_p99", "cached_pct",
 	}
 }
 
@@ -189,6 +286,7 @@ func appendCSV(path string, label string, policy string, workload string, rate f
 		rows = ensureColumn(rows, "policy", 1)
 		rows = ensureColumn(rows, "workload", 2)
 		rows = ensureColumn(rows, "err_other", 8)
+		rows = ensureColumn(rows, "cached_pct", len(rows[0]))
 	}
 
 	rows = append(rows, []string{
@@ -205,6 +303,7 @@ func appendCSV(path string, label string, policy string, workload string, rate f
 		ms(ttft.Percentile(0.99)),
 		ms(total.Percentile(0.50)),
 		ms(total.Percentile(0.99)),
+		cachedPct(st),
 	})
 
 	f, err := os.Create(path)
@@ -227,12 +326,20 @@ func main() {
 	csvPath := flag.String("csv", "loadgen.csv", "append a results row to this CSV file (empty to skip)")
 	label := flag.String("label", "", "what this run is (e.g. \"3x gemma-4-e2b-it-q4, slots=1\")")
 	policy := flag.String("policy", "", "routing policy this run measured (round-robin, least-inflight, cache-aware)")
-	workload := flag.String("workload", "mixed", "mixed (old prompts), shared (common prefix), or unique (no common prefix)")
-	maxTokens := flag.Int("max-tokens", 16, "generation length for shared and unique workloads")
+	workload := flag.String("workload", "mixed", "mixed (old prompts), shared (one common prefix), sessions (one prefix per conversation), or unique (no common prefix)")
+	maxTokens := flag.Int("max-tokens", 16, "generation length for shared, sessions, and unique workloads")
+	sessions := flag.Int("sessions", 6, "conversations open at once in the sessions workload")
+	turns := flag.Int("turns", 4, "questions per conversation in the sessions workload before a new one replaces it")
 	flag.Parse()
 
+	var convs *conversations
 	switch *workload {
 	case "mixed", "shared", "unique":
+	case "sessions":
+		if *sessions < 1 || *turns < 1 {
+			log.Fatalf("sessions and turns must be positive, got %d and %d", *sessions, *turns)
+		}
+		convs = newConversations(*sessions, *turns)
 	default:
 		log.Fatalf("unknown workload %q", *workload)
 	}
@@ -267,6 +374,10 @@ func main() {
 				ttft.Percentile(0.50), ttft.Percentile(0.95), ttft.Percentile(0.99))
 			fmt.Printf("total:  p50=%v p95=%v p99=%v\n",
 				total.Percentile(0.50), total.Percentile(0.95), total.Percentile(0.99))
+			if pct := cachedPct(&st); pct != "" {
+				fmt.Printf("prompt tokens:  cached=%d  evaluated=%d  (%s%% from cache)\n",
+					st.promptCached.Load(), st.promptEvaluated.Load(), pct)
+			}
 
 			if *csvPath != "" {
 				if err := appendCSV(*csvPath, *label, *policy, *workload, *rate, &st, ttft, total); err != nil {
@@ -278,8 +389,11 @@ func main() {
 		case <-ticker.C:
 			st.sent.Add(1)
 			wg.Add(1)
-			request := requestBody(*workload, *maxTokens)
-			go sendOne(*url, request, ttft, total, &st, &wg)
+			request, answered := requestBody(*workload, *maxTokens, convs)
+			go func() {
+				defer answered()
+				sendOne(*url, request, ttft, total, &st, &wg)
+			}()
 		}
 	}
 }
